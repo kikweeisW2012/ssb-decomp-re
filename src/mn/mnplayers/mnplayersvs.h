@@ -150,6 +150,9 @@ extern sb32 mnPlayersVSCheckSingleTeam(void);
 extern sb32 mnPlayersVSCheckNoPuckOnPortraitAll(void);
 extern sb32 mnPlayersVSCheckReady(void);
 extern void mnPlayersVSSetSceneData(void);
+#ifdef PORT
+extern void mnPlayersVSSetSceneDataOnline(void);
+#endif
 extern void mnPlayersVSPauseSlotProcesses(void);
 extern void mnPlayersVSFuncRun(GObj *gobj);
 extern s32 mnPlayersVSGetNextTimeValue(s32 current_value);

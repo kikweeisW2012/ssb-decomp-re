@@ -333,6 +333,15 @@ void syControllerFuncRead(void)
 
     evt.type = CONT_EVENT_UPDATE_GLOBAL_DATA;
     syControllerDispatchEvent(&evt);
+
+#ifdef PORT
+    /* Online VS: exchange pads with the paired instance now, before this
+     * frame's menu or battle reads gSYControllerDevices. */
+    {
+        extern void port_netplay_tick(void);
+        port_netplay_tick();
+    }
+#endif
 }
 
 void unref_80004338(s32 arg0, s32 arg1)

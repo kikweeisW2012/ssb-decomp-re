@@ -11,5 +11,26 @@ extern sb32 syNetPeerCheckStartBarrierReleased(void);
 extern void syNetPeerUpdateBattleGate(void);
 extern void syNetPeerUpdate(void);
 extern void syNetPeerStopVSSession(void);
+/* Online lockstep: send this tick's frames, then hold (bounded) until the
+ * peer's frame for the same tick is staged. */
+extern void syNetPeerSendLocalInput(void);
+extern sb32 syNetPeerWaitForRemoteTick(u32 tick);
+
+/* User-facing online session, driven by the port layer's VS Mode menu flow.
+ *
+ * These replace the debug environment variables: the port layer owns
+ * matchmaking, calls syNetPeerStartOnlineSession() once two peers know each
+ * other's address, and calls syNetPeerSyncOnlineBattle() to make both peers
+ * enter the same battle. */
+extern sb32 syNetPeerStartOnlineSession(s32 local_player, s32 remote_player, const char *bind_address,
+                                        const char *peer_address, sb32 is_host, u32 input_delay);
+extern void syNetPeerStopOnlineSession(void);
+extern sb32 syNetPeerIsOnlineSessionActive(void);
+extern void syNetPeerSetOnlineFighter(s32 fighter_kind);
+extern s32 syNetPeerGetOnlineFighter(void);
+extern void syNetPeerSetOnlineStage(s32 stage_kind);
+extern s32 syNetPeerGetOnlineStage(void);
+extern sb32 syNetPeerSyncOnlineBattle(void);
+extern sb32 syNetPeerOnlineHasPendingConfig(void);
 
 #endif /* _SYNETPEER_H_ */

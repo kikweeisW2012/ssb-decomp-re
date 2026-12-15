@@ -1,5 +1,6 @@
 #include <sys/netinput.h>
 
+#include <string.h>
 #include <sys/netpeer.h>
 #include <sys/taskman.h>
 
@@ -16,6 +17,16 @@ SYNetInputFrame sSYNetInputHistory[MAXCONTROLLERS][SYNETINPUT_HISTORY_LENGTH];
 SYNetInputFrame sSYNetInputRemoteHistory[MAXCONTROLLERS][SYNETINPUT_HISTORY_LENGTH];
 SYNetInputFrame sSYNetInputSavedHistory[MAXCONTROLLERS][SYNETINPUT_HISTORY_LENGTH];
 SYNetInputFrame sSYNetInputReplayFrames[MAXCONTROLLERS][SYNETINPUT_REPLAY_MAX_FRAMES];
+/* Which local hardware controller feeds each netplay slot. Online sessions
+ * set the local player's slot to device 0 (the only pad the local machine
+ * reads), because the slot index is the match seat, not the pad port. */
+s32 sSYNetInputLocalDevices[MAXCONTROLLERS];
+/* Hardware controller state captured right after syControllerFuncRead(),
+ * before publishing overwrites gSYControllerDevices with resolved frames.
+ * Without this a remote seat published into device 0 would feed back into
+ * the local seat's read on the next tick. */
+SYController sSYNetInputDeviceSnapshot[MAXCONTROLLERS];
+sb32 sSYNetInputIsSnapshotValid;
 SYNetInputReplayMetadata sSYNetInputReplayMetadata;
 u32 sSYNetInputTick;
 u32 sSYNetInputRecordedFrameCount;
@@ -131,9 +142,13 @@ void syNetInputReset(void)
 	sSYNetInputReplayMetadata.item_appearance_rate = 0;
 	sSYNetInputReplayMetadata.is_not_teamshadows = FALSE;
 
+	sSYNetInputIsSnapshotValid = FALSE;
+
 	for (player = 0; player < MAXCONTROLLERS; player++)
 	{
 		sSYNetInputSlots[player].source = nSYNetInputSourceLocal;
+		sSYNetInputLocalDevices[player] = player;
+		memset(&sSYNetInputDeviceSnapshot[player], 0, sizeof(sSYNetInputDeviceSnapshot[player]));
 		syNetInputClearFrame(&sSYNetInputSlots[player].last_confirmed);
 		syNetInputClearFrame(&sSYNetInputSlots[player].last_published);
 		sSYNetInputReplayMetadata.player_kinds[player] = 0;
@@ -179,6 +194,23 @@ SYNetInputSource syNetInputGetSlotSource(s32 player)
 	return sSYNetInputSlots[player].source;
 }
 
+void syNetInputSetLocalDevice(s32 player, s32 device)
+{
+	if ((syNetInputCheckPlayer(player) != FALSE) && (device >= 0) && (device < MAXCONTROLLERS))
+	{
+		sSYNetInputLocalDevices[player] = device;
+	}
+}
+
+s32 syNetInputGetLocalDevice(s32 player)
+{
+	if (syNetInputCheckPlayer(player) == FALSE)
+	{
+		return 0;
+	}
+	return sSYNetInputLocalDevices[player];
+}
+
 void syNetInputSetRemoteInput(s32 player, u32 tick, u16 buttons, s8 stick_x, s8 stick_y)
 {
 	SYNetInputFrame frame;
@@ -203,7 +235,13 @@ void syNetInputSetSavedInput(s32 player, u32 tick, u16 buttons, s8 stick_x, s8 s
 
 void syNetInputMakeLocalFrame(s32 player, u32 tick, SYNetInputFrame *out_frame)
 {
-	SYController *controller = &gSYControllerDevices[player];
+	SYController *controller;
+
+	if (sSYNetInputIsSnapshotValid != FALSE)
+	{
+		controller = &sSYNetInputDeviceSnapshot[sSYNetInputLocalDevices[player]];
+	}
+	else controller = &gSYControllerDevices[player];
 
 	syNetInputMakeFrame
 	(
@@ -532,24 +570,142 @@ sb32 syNetInputGetReplayMetadata(SYNetInputReplayMetadata *out_metadata)
 	return TRUE;
 }
 
-void syNetInputFuncRead(void)
+/* ── Online VS pad relay (port/netplay) ─────────────────────────────────────
+ * Until the VS battle scene starts, the engine reads the pads once per frame
+ * through syControllerFuncRead() and every VS menu reads the seats directly
+ * from gSYControllerDevices. The port relays both pads at that point so two
+ * machines walk the same menus with the same two controllers. */
+
+u16 sSYNetInputRelayPrevButtons[MAXCONTROLLERS];
+sb32 sSYNetInputRelayIsValid[MAXCONTROLLERS];
+/* Hardware controller read as this instance's local pad. LAN instances keep
+ * device 0; two windows on one machine use different devices so one physical
+ * pad cannot feed both seats. */
+s32 sSYNetInputPadDevice = 0;
+
+void syNetInputSetLocalPadDevice(s32 device)
+{
+	if ((device >= 0) && (device < MAXCONTROLLERS))
+	{
+		sSYNetInputPadDevice = device;
+	}
+}
+
+void syNetInputGetLocalPad(u16 *out_buttons, s8 *out_stick_x, s8 *out_stick_y)
+{
+	SYController *pad = &gSYControllerDevices[sSYNetInputPadDevice];
+
+	if (out_buttons != NULL)
+	{
+		*out_buttons = pad->button_hold;
+	}
+	if (out_stick_x != NULL)
+	{
+		*out_stick_x = pad->stick_range.x;
+	}
+	if (out_stick_y != NULL)
+	{
+		*out_stick_y = pad->stick_range.y;
+	}
+}
+
+void syNetInputSetRelayPad(s32 device, u16 buttons, s8 stick_x, s8 stick_y)
+{
+	SYController *pad;
+	u16 prev;
+	u16 pressed;
+	u16 released;
+
+	if ((device < 0) || (device >= MAXCONTROLLERS))
+	{
+		return;
+	}
+	pad = &gSYControllerDevices[device];
+	prev = (sSYNetInputRelayIsValid[device] != FALSE) ? sSYNetInputRelayPrevButtons[device] : 0;
+	pressed = (buttons ^ prev) & buttons;
+	released = (buttons ^ prev) & prev;
+
+	pad->button_hold = buttons;
+	pad->button_tap = pressed;
+	pad->button_update = pressed;
+	pad->button_release = released;
+	pad->stick_range.x = stick_x;
+	pad->stick_range.y = stick_y;
+
+	sSYNetInputRelayPrevButtons[device] = buttons;
+	sSYNetInputRelayIsValid[device] = TRUE;
+}
+
+sb32 syNetInputHasRemoteFrame(s32 player, u32 tick)
+{
+	return syNetInputGetStoredFrame(sSYNetInputRemoteHistory, player, tick, NULL);
+}
+
+/* Resolve one seat for the current tick, publish it into the legacy controller
+ * globals and record it when a replay is running. */
+void syNetInputResolvePlayer(u32 tick, s32 player)
 {
 	SYNetInputFrame frame;
+
+	syNetInputResolveFrame(player, tick, &frame);
+	syNetInputPublishFrame(player, &frame);
+
+	if (sSYNetInputIsRecording != FALSE)
+	{
+		syNetInputSetReplayFrame(player, tick, &frame);
+	}
+}
+
+void syNetInputFuncRead(void)
+{
 	u32 tick;
 	s32 player;
+	sb32 is_online;
 
 	syControllerFuncRead();
 	tick = syNetInputGetTick();
 
+	/* Snapshot the hardware pads before publishing replaces the legacy
+	 * controller globals with resolved (local + remote) frames. */
 	for (player = 0; player < MAXCONTROLLERS; player++)
 	{
-		syNetInputResolveFrame(player, tick, &frame);
-		syNetInputPublishFrame(player, &frame);
+		sSYNetInputDeviceSnapshot[player] = gSYControllerDevices[player];
+	}
+	sSYNetInputIsSnapshotValid = TRUE;
 
-		if (sSYNetInputIsRecording != FALSE)
+	is_online = (syNetPeerIsOnlineSessionActive() != FALSE) ? TRUE : FALSE;
+
+	/* Online: publish this machine's own seat first, send the tick, then hold
+	 * until the peer's frame for the same tick is here. Both machines then
+	 * simulate the same inputs on the same tick, so items, positions and the
+	 * RNG stay equal. A guessed (predicted) peer frame instead lets each
+	 * machine slowly play its own game. */
+	for (player = 0; player < MAXCONTROLLERS; player++)
+	{
+		if ((is_online != FALSE) && (sSYNetInputSlots[player].source != nSYNetInputSourceLocal))
 		{
-			syNetInputSetReplayFrame(player, tick, &frame);
+			continue;
 		}
+		syNetInputResolvePlayer(tick, player);
+	}
+
+	if ((is_online != FALSE) && (syNetPeerCheckStartBarrierReleased() != FALSE))
+	{
+		syNetPeerSendLocalInput();
+		syNetPeerWaitForRemoteTick(tick);
+	}
+
+	for (player = 0; player < MAXCONTROLLERS; player++)
+	{
+		if (is_online == FALSE)
+		{
+			break;
+		}
+		if (sSYNetInputSlots[player].source == nSYNetInputSourceLocal)
+		{
+			continue;
+		}
+		syNetInputResolvePlayer(tick, player);
 	}
 	syNetInputPublishMainController();
 

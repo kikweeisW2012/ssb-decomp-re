@@ -8,6 +8,7 @@
 #ifdef PORT
 #include <sys/audio.h>
 extern void *func_800269C0_275C0(u16 id);
+extern void port_netplay_set_online_mode(int enabled);
 #endif
 
 
@@ -40,7 +41,8 @@ mnCommonSetOptionChangeWaitN(sMNModeSelectOptionChangeWait, is_button, stick_ran
 
 // 0x80132B90
 #ifdef PORT
-u32 dMNModeSelectFileIDs[/* */] = { llMNCommonFileID, llMNMainFileID };
+/* [2] MNCommonFonts: glyphs for the Local/Online VS prompt. */
+u32 dMNModeSelectFileIDs[/* */] = { llMNCommonFileID, llMNMainFileID, llMNCommonFontsFileID };
 #else
 u32 dMNModeSelectFileIDs[/* */] = { &llMNCommonFileID, &llMNMainFileID };
 #endif
@@ -138,7 +140,14 @@ s32 sMNModeSelectTotalTimeTics;
 s32 sMNModeSelectReturnTic;
 
 // 0x80132CA8
-LBFileNode sMNModeSelectStatusBuffer[24];
+LBFileNode sMNModeSelectStatusBuffer[32];
+
+#ifdef PORT
+/* VS Mode asks Local or Online before it leaves this menu. */
+static GObj *sMNModeSelectVSOnlineGObj;
+static s32 sMNModeSelectVSOnlinePrompt;
+static s32 sMNModeSelectVSOnlineChoice;
+#endif
 
 // 0x80132D68
 void *sMNModeSelectFiles[ARRAY_COUNT(dMNModeSelectFileIDs)];
@@ -794,7 +803,111 @@ void mnModeSelectInitVars(void)
     
     sMNModeSelectTotalTimeTics = 0;
     sMNModeSelectReturnTic = sMNModeSelectTotalTimeTics + I_MIN_TO_TICS(5);
+
+#ifdef PORT
+    sMNModeSelectVSOnlinePrompt = 0;
+    sMNModeSelectVSOnlineChoice = 0;
+    sMNModeSelectVSOnlineGObj = NULL;
+#endif
 }
+
+#ifdef PORT
+/* // // // // // // // // // // // // // // // // // // // // // // // //
+ * VS Mode asks Local or Online. Local keeps the normal SSB64 VS flow;
+ * Online opens the solo character select and matchmakes in the background.
+ * // // // // // // // // // // // // // // // // // // // // // // // */
+
+static void mnModeSelectMakeVSOnlinePromptString(GObj *gobj, const char *str, f32 x, f32 y, u32 *color)
+{
+    intptr_t offsets[/* */] =
+    {
+        llMNCommonFontsLetterASprite, llMNCommonFontsLetterBSprite,
+        llMNCommonFontsLetterCSprite, llMNCommonFontsLetterDSprite,
+        llMNCommonFontsLetterESprite, llMNCommonFontsLetterFSprite,
+        llMNCommonFontsLetterGSprite, llMNCommonFontsLetterHSprite,
+        llMNCommonFontsLetterISprite, llMNCommonFontsLetterJSprite,
+        llMNCommonFontsLetterKSprite, llMNCommonFontsLetterLSprite,
+        llMNCommonFontsLetterMSprite, llMNCommonFontsLetterNSprite,
+        llMNCommonFontsLetterOSprite, llMNCommonFontsLetterPSprite,
+        llMNCommonFontsLetterQSprite, llMNCommonFontsLetterRSprite,
+        llMNCommonFontsLetterSSprite, llMNCommonFontsLetterTSprite,
+        llMNCommonFontsLetterUSprite, llMNCommonFontsLetterVSprite,
+        llMNCommonFontsLetterWSprite, llMNCommonFontsLetterXSprite,
+        llMNCommonFontsLetterYSprite, llMNCommonFontsLetterZSprite
+    };
+    SObj *sobj;
+    f32 start_x = x;
+    s32 i;
+
+    for (i = 0; str[i] != '\0'; i++)
+    {
+        if (str[i] == ' ')
+        {
+            start_x += 4.0F;
+            continue;
+        }
+        sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNModeSelectFiles[2], offsets[str[i] - 'A']));
+        sobj->pos.x = start_x;
+        sobj->pos.y = y;
+        sobj->sprite.attr &= ~SP_FASTCOPY;
+        sobj->sprite.attr |= SP_TRANSPARENT;
+        sobj->sprite.red = color[0];
+        sobj->sprite.green = color[1];
+        sobj->sprite.blue = color[2];
+        start_x += sobj->sprite.width + 1.0F;
+    }
+}
+
+static void mnModeSelectMakeVSOnlinePromptCamera(void)
+{
+    CObj *cobj = CObjGetStruct
+    (
+        gcMakeCameraGObj
+        (
+            1,
+            NULL,
+            1,
+            GOBJ_PRIORITY_DEFAULT,
+            lbCommonDrawSprite,
+            60,
+            COBJ_MASK_DLLINK(2),
+            ~0,
+            FALSE,
+            nGCProcessKindFunc,
+            NULL,
+            1,
+            FALSE
+        )
+    );
+    syRdpSetViewport(&cobj->viewport, 10.0F, 10.0F, 310.0F, 230.0F);
+}
+
+static void mnModeSelectEjectVSOnlinePrompt(void)
+{
+    if (sMNModeSelectVSOnlineGObj != NULL)
+    {
+        gcEjectGObj(sMNModeSelectVSOnlineGObj);
+        sMNModeSelectVSOnlineGObj = NULL;
+    }
+}
+
+static void mnModeSelectMakeVSOnlinePrompt(void)
+{
+    u32 selected[/* */] = { 0xFF, 0xFF, 0xFF };
+    u32 unselected[/* */] = { 0x80, 0x80, 0x80 };
+    GObj *gobj;
+
+    mnModeSelectEjectVSOnlinePrompt();
+    gobj = gcMakeGObjSPAfter(0, NULL, 4, GOBJ_PRIORITY_DEFAULT);
+    gcAddGObjDisplay(gobj, lbCommonDrawSObjAttr, 2, GOBJ_PRIORITY_DEFAULT, ~0);
+    sMNModeSelectVSOnlineGObj = gobj;
+
+    mnModeSelectMakeVSOnlinePromptString(gobj, "LOCAL", 96.0F, 205.0F,
+                                          (sMNModeSelectVSOnlineChoice == 0) ? selected : unselected);
+    mnModeSelectMakeVSOnlinePromptString(gobj, "ONLINE", 172.0F, 205.0F,
+                                          (sMNModeSelectVSOnlineChoice == 1) ? selected : unselected);
+}
+#endif
 
 // 0x801325E8
 void mnModeSelectFuncRun(GObj *gobj)
@@ -834,6 +947,53 @@ void mnModeSelectFuncRun(GObj *gobj)
         {
             sMNModeSelectOptionChangeWait = 0;
         }
+#ifdef PORT
+        if (sMNModeSelectVSOnlinePrompt != 0)
+        {
+            if (scSubsysControllerGetPlayerTapButtons(D_JPAD | L_JPAD | D_CBUTTONS | L_CBUTTONS) != FALSE)
+            {
+                sMNModeSelectVSOnlineChoice ^= 1;
+                func_800269C0_275C0(nSYAudioFGMMenuScroll2);
+                mnModeSelectMakeVSOnlinePrompt();
+            }
+            if (scSubsysControllerGetPlayerTapButtons(A_BUTTON | START_BUTTON) != FALSE)
+            {
+                func_800269C0_275C0(nSYAudioFGMMenuSelect);
+                gSCManagerSceneData.scene_prev = gSCManagerSceneData.scene_curr;
+
+                if (sMNModeSelectVSOnlineChoice == 0)
+                {
+                    port_netplay_set_online_mode(0);
+                    gSCManagerSceneData.scene_curr = nSCKindVSMode;
+                }
+                else
+                {
+                    port_netplay_set_online_mode(1);
+                    /* Fresh solo character select, straight to battle.
+                     * Online defaults: 3 stocks, no items. The stock UI and
+                     * battle stock count add one internally, so store 2. */
+                    gSCManagerTransferBattleState.is_reset_players = TRUE;
+                    gSCManagerTransferBattleState.is_stage_select = FALSE;
+                    gSCManagerTransferBattleState.is_team_battle = FALSE;
+                    gSCManagerTransferBattleState.game_rules = SCBATTLE_GAMERULE_STOCK;
+                    gSCManagerTransferBattleState.time_limit = 8;
+                    gSCManagerTransferBattleState.stocks = 2;
+                    gSCManagerTransferBattleState.item_toggles = 0;
+                    gSCManagerTransferBattleState.item_appearance_rate = nSCBattleItemSwitchNone;
+                    gSCManagerSceneData.scene_curr = nSCKindPlayersVS;
+                }
+                syTaskmanSetLoadScene();
+                return;
+            }
+            if (scSubsysControllerGetPlayerTapButtons(B_BUTTON) != FALSE)
+            {
+                func_800269C0_275C0(nSYAudioFGMMenuScroll2);
+                mnModeSelectEjectVSOnlinePrompt();
+                sMNModeSelectVSOnlinePrompt = 0;
+            }
+            return;
+        }
+#endif
         if (scSubsysControllerGetPlayerTapButtons(A_BUTTON | START_BUTTON) != FALSE)
         {
             switch (sMNModeSelectOption)
@@ -849,12 +1009,19 @@ void mnModeSelectFuncRun(GObj *gobj)
                 
             case nMNModeSelectOptionVSMode:
                 func_800269C0_275C0(nSYAudioFGMMenuSelect);
-                
+#ifdef PORT
+                /* Ask Local or Online before leaving this menu. */
+                sMNModeSelectVSOnlinePrompt = 1;
+                sMNModeSelectVSOnlineChoice = 0;
+                mnModeSelectMakeVSOnlinePrompt();
+                return;
+#else
                 gSCManagerSceneData.scene_prev = gSCManagerSceneData.scene_curr;
                 gSCManagerSceneData.scene_curr = nSCKindVSMode;
                 
                 syTaskmanSetLoadScene();
                 return;
+#endif
                 
             case nMNModeSelectOptionOption:
                 func_800269C0_275C0(nSYAudioFGMMenuSelect);
@@ -986,6 +1153,9 @@ void mnModeSelectFuncStart(void)
     mnModeSelectInitVars();
     mnModeSelectMakeDecalsCamera();
     mnModeSelectMakeLabelsCamera();
+#ifdef PORT
+    mnModeSelectMakeVSOnlinePromptCamera();
+#endif
     mnModeSelectMakeDecals();
     mnModeSelectMakeOptions();
     mnModeSelectMakeLabels();

@@ -14,7 +14,23 @@ extern int atoi(const char *s);
 extern void port_log(const char *fmt, ...);
 #endif
 
-#if defined(PORT) && !defined(_WIN32)
+/* UDP transport. POSIX and Winsock share the same call shapes, so only the
+ * BSD-only details go behind the wrappers further down: closing a handle,
+ * switching non-blocking mode, testing "would block", and the SO_REUSEADDR
+ * optval type. */
+#if defined(PORT)
+#define SYNETPEER_HAS_SOCKETS 1
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <string.h>
+typedef SOCKET SYNetPeerSocketHandle;
+#define SYNETPEER_SOCKET_INVALID INVALID_SOCKET
+#else
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -22,6 +38,9 @@ extern void port_log(const char *fmt, ...);
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
+typedef int SYNetPeerSocketHandle;
+#define SYNETPEER_SOCKET_INVALID (-1)
+#endif
 #endif
 
 #define SYNETPEER_MAGIC 0x53534E50 // SSNP
@@ -41,7 +60,19 @@ extern void port_log(const char *fmt, ...);
 #define SYNETPEER_BOOTSTRAP_RETRY_COUNT 300
 #define SYNETPEER_BOOTSTRAP_RETRY_USECS 16666
 #define SYNETPEER_BARRIER_LOG_INTERVAL 30
+/* Online matches give up on a peer that never reaches the battle. Without
+ * this an instance whose peer is still in the menus holds its battle scene
+ * forever, which looks like a freeze. */
+#define SYNETPEER_BATTLE_BARRIER_TIMEOUT_FRAMES 180
 #define SYNETPEER_BATTLE_START_REPEAT_FRAMES 30
+/* Lockstep input hold. The battle advances one tick only when both machines
+ * hold each other's buttons for that tick, so a late or lost packet costs a
+ * short stall instead of a guessed frame that no longer matches the peer.
+ * The follow-up timeouts a dead peer so the battle cannot freeze forever. */
+#define SYNETPEER_INPUT_WAIT_TIMEOUT_USECS 500000
+#define SYNETPEER_INPUT_WAIT_STEP_USECS 200
+#define SYNETPEER_INPUT_WAIT_RESEND_USECS 5000
+#define SYNETPEER_INPUT_WAIT_WARN_USECS 20000
 
 #define SYNETPEER_PACKET_INPUT 0
 #define SYNETPEER_PACKET_MATCH_CONFIG 1
@@ -102,10 +133,53 @@ u32 sSYNetPeerBattleStartRepeatFrames;
 u32 sSYNetPeerExecutionHoldFrames;
 sb32 sSYNetPeerExecutionBeginLogged;
 
-#if defined(PORT) && !defined(_WIN32)
-s32 sSYNetPeerSocket = -1;
+void syNetPeerResetBattleBarrier(void);
+
+/* Set while a VS Mode "Online" match owns the transport. Cleared when that
+ * battle ends (see syNetPeerStopVSSession). */
+sb32 sSYNetPeerIsOnlineSession;
+
+#ifdef SYNETPEER_HAS_SOCKETS
+SYNetPeerSocketHandle sSYNetPeerSocket = SYNETPEER_SOCKET_INVALID;
+sb32 sSYNetPeerIsNetStackReady;
 struct sockaddr_in sSYNetPeerBindAddress;
 struct sockaddr_in sSYNetPeerPeerAddress;
+
+void syNetPeerCloseHandle(SYNetPeerSocketHandle handle)
+{
+#ifdef _WIN32
+	closesocket(handle);
+#else
+	close(handle);
+#endif
+}
+
+s32 syNetPeerGetLastSocketError(void)
+{
+#ifdef _WIN32
+	return WSAGetLastError();
+#else
+	return errno;
+#endif
+}
+
+sb32 syNetPeerIsWouldBlockError(s32 error)
+{
+#ifdef _WIN32
+	return (error == WSAEWOULDBLOCK) ? TRUE : FALSE;
+#else
+	return ((error == EAGAIN) || (error == EWOULDBLOCK)) ? TRUE : FALSE;
+#endif
+}
+
+void syNetPeerSleepMicros(u32 usecs)
+{
+#ifdef _WIN32
+	Sleep((DWORD)((usecs + 999U) / 1000U));
+#else
+	usleep(usecs);
+#endif
+}
 #endif
 
 u32 syNetPeerChecksumAccumulateU32(u32 checksum, u32 value)
@@ -289,10 +363,10 @@ sb32 syNetPeerCheckMetadata(const SYNetInputReplayMetadata *metadata)
 	return TRUE;
 }
 
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 void syNetPeerSleepBootstrapRetry(void)
 {
-	usleep(SYNETPEER_BOOTSTRAP_RETRY_USECS);
+	syNetPeerSleepMicros(SYNETPEER_BOOTSTRAP_RETRY_USECS);
 }
 
 const char *syNetPeerFindPortSeparator(const char *text)
@@ -373,42 +447,72 @@ sb32 syNetPeerParseIPv4Address(const char *text, struct sockaddr_in *out_address
 
 void syNetPeerCloseSocket(void)
 {
-	if (sSYNetPeerSocket >= 0)
+	if (sSYNetPeerSocket != SYNETPEER_SOCKET_INVALID)
 	{
-		close(sSYNetPeerSocket);
-		sSYNetPeerSocket = -1;
+		syNetPeerCloseHandle(sSYNetPeerSocket);
+		sSYNetPeerSocket = SYNETPEER_SOCKET_INVALID;
 	}
 }
 
 sb32 syNetPeerOpenSocket(void)
 {
-	s32 flags;
 	s32 reuse = 1;
+	sb32 is_ready = TRUE;
 
-	if (sSYNetPeerSocket >= 0)
+	if (sSYNetPeerSocket != SYNETPEER_SOCKET_INVALID)
 	{
 		return TRUE;
 	}
+#ifdef _WIN32
+	if (sSYNetPeerIsNetStackReady == FALSE)
+	{
+		WSADATA wsa_data;
+
+		if (WSAStartup(MAKEWORD(2, 2), &wsa_data) != 0)
+		{
+			port_log("SSB64 NetPeer: WSAStartup failed error=%d\n", syNetPeerGetLastSocketError());
+			return FALSE;
+		}
+		sSYNetPeerIsNetStackReady = TRUE;
+	}
+#endif
 	sSYNetPeerSocket = socket(AF_INET, SOCK_DGRAM, 0);
 
-	if (sSYNetPeerSocket < 0)
+	if (sSYNetPeerSocket == SYNETPEER_SOCKET_INVALID)
 	{
-		port_log("SSB64 NetPeer: socket failed errno=%d\n", errno);
+		port_log("SSB64 NetPeer: socket failed error=%d\n", syNetPeerGetLastSocketError());
 		return FALSE;
 	}
-	setsockopt(sSYNetPeerSocket, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+	setsockopt(sSYNetPeerSocket, SOL_SOCKET, SO_REUSEADDR, (const char*)&reuse, sizeof(reuse));
 
 	if (bind(sSYNetPeerSocket, (struct sockaddr*)&sSYNetPeerBindAddress, sizeof(sSYNetPeerBindAddress)) != 0)
 	{
-		port_log("SSB64 NetPeer: bind failed errno=%d\n", errno);
+		port_log("SSB64 NetPeer: bind failed error=%d\n", syNetPeerGetLastSocketError());
 		syNetPeerCloseSocket();
 		return FALSE;
 	}
-	flags = fcntl(sSYNetPeerSocket, F_GETFL, 0);
-
-	if ((flags < 0) || (fcntl(sSYNetPeerSocket, F_SETFL, flags | O_NONBLOCK) != 0))
+#ifdef _WIN32
 	{
-		port_log("SSB64 NetPeer: nonblocking setup failed errno=%d\n", errno);
+		u_long nonblocking = 1;
+
+		if (ioctlsocket(sSYNetPeerSocket, FIONBIO, &nonblocking) != 0)
+		{
+			is_ready = FALSE;
+		}
+	}
+#else
+	{
+		s32 flags = fcntl(sSYNetPeerSocket, F_GETFL, 0);
+
+		if ((flags < 0) || (fcntl(sSYNetPeerSocket, F_SETFL, flags | O_NONBLOCK) != 0))
+		{
+			is_ready = FALSE;
+		}
+	}
+#endif
+	if (is_ready == FALSE)
+	{
+		port_log("SSB64 NetPeer: nonblocking setup failed error=%d\n", syNetPeerGetLastSocketError());
 		syNetPeerCloseSocket();
 		return FALSE;
 	}
@@ -475,7 +579,7 @@ void syNetPeerApplyBootstrapMetadata(const SYNetInputReplayMetadata *metadata)
 #endif
 }
 
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 void syNetPeerSendBytes(const u8 *buffer, u32 size)
 {
 	sendto(sSYNetPeerSocket, buffer, size, 0,
@@ -485,7 +589,7 @@ void syNetPeerSendBytes(const u8 *buffer, u32 size)
 
 void syNetPeerSendControlPacket(u16 packet_type)
 {
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 	u8 buffer[SYNETPEER_CONTROL_PACKET_BYTES];
 	u8 *cursor = buffer;
 	u32 checksum;
@@ -500,7 +604,7 @@ void syNetPeerSendControlPacket(u16 packet_type)
 #endif
 }
 
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 void syNetPeerSendMatchConfigPacket(void)
 {
 	u8 buffer[SYNETPEER_BOOTSTRAP_PACKET_BYTES];
@@ -632,11 +736,11 @@ void syNetPeerReceiveBootstrapPackets(void)
 
 	while (TRUE)
 	{
-		ssize_t size = recvfrom(sSYNetPeerSocket, buffer, sizeof(buffer), 0, NULL, NULL);
+		int size = recvfrom(sSYNetPeerSocket, buffer, sizeof(buffer), 0, NULL, NULL);
 
 		if (size < 0)
 		{
-			if ((errno != EAGAIN) && (errno != EWOULDBLOCK))
+			if (syNetPeerIsWouldBlockError(syNetPeerGetLastSocketError()) == FALSE)
 			{
 				sSYNetPeerPacketsDropped++;
 			}
@@ -833,7 +937,6 @@ void syNetPeerInitDebugEnv(void)
 		         sSYNetPeerLocalPlayer, sSYNetPeerRemotePlayer);
 		return;
 	}
-#if !defined(_WIN32)
 	if ((syNetPeerParseIPv4Address(bind_env, &sSYNetPeerBindAddress) == FALSE) ||
 		(syNetPeerParseIPv4Address(peer_env, &sSYNetPeerPeerAddress) == FALSE))
 	{
@@ -846,15 +949,12 @@ void syNetPeerInitDebugEnv(void)
 	         sSYNetPeerSessionID, sSYNetPeerBootstrapIsEnabled, sSYNetPeerBootstrapIsHost,
 	         sSYNetPeerBootstrapSeed, bind_env, peer_env);
 	syNetPeerRunBootstrap();
-#else
-	port_log("SSB64 NetPeer: debug UDP netplay is not implemented on Windows yet\n");
-#endif
 #endif
 }
 
 void syNetPeerStartVSSession(void)
 {
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 	if ((sSYNetPeerIsEnabled == FALSE) || (sSYNetPeerIsConfigured == FALSE))
 	{
 		return;
@@ -893,6 +993,11 @@ void syNetPeerStartVSSession(void)
 
 	syNetInputSetSlotSource(sSYNetPeerLocalPlayer, nSYNetInputSourceLocal);
 	syNetInputSetSlotSource(sSYNetPeerRemotePlayer, nSYNetInputSourceRemotePredicted);
+	/* An online match keeps this machine's pad in the device slot equal to its
+	 * own seat: the port's pad relay publishes the host's pad into device 0
+	 * and the peer's pad into device 1, so seat 1 reads device 1. Debug P2P
+	 * sessions keep the single-pad default (every seat reads device 0). */
+	syNetInputSetLocalDevice(sSYNetPeerLocalPlayer, (sSYNetPeerIsOnlineSession != FALSE) ? sSYNetPeerLocalPlayer : 0);
 
 	port_log("SSB64 NetPeer: VS session start role=%s local=%d remote=%d delay=%u barrier=%d tick=%u\n",
 	         (sSYNetPeerBootstrapIsHost != FALSE) ? "host" : "client",
@@ -987,7 +1092,7 @@ void syNetPeerBuildPacket(u8 *buffer, u32 *out_size)
 
 void syNetPeerSendLocalInput(void)
 {
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 	u8 buffer[SYNETPEER_PACKET_BYTES];
 	u32 size;
 
@@ -997,8 +1102,8 @@ void syNetPeerSendLocalInput(void)
 	{
 		return;
 	}
-	if (sendto(sSYNetPeerSocket, buffer, size, 0,
-	           (struct sockaddr*)&sSYNetPeerPeerAddress, sizeof(sSYNetPeerPeerAddress)) == (ssize_t)size)
+	if ((s32)sendto(sSYNetPeerSocket, buffer, size, 0,
+	                (struct sockaddr*)&sSYNetPeerPeerAddress, sizeof(sSYNetPeerPeerAddress)) == (s32)size)
 	{
 		sSYNetPeerPacketsSent++;
 		sSYNetPeerSendSeq++;
@@ -1024,7 +1129,7 @@ void syNetPeerHandlePacket(const u8 *buffer, s32 size)
 	u32 current_tick = syNetInputGetTick();
 	s32 i;
 
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 	if (size == SYNETPEER_CONTROL_PACKET_BYTES)
 	{
 		syNetPeerHandleControlPacket(buffer, size);
@@ -1148,16 +1253,16 @@ void syNetPeerHandlePacket(const u8 *buffer, s32 size)
 
 void syNetPeerReceiveRemoteInput(void)
 {
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 	u8 buffer[SYNETPEER_PACKET_BYTES];
 
 	while (TRUE)
 	{
-		ssize_t size = recvfrom(sSYNetPeerSocket, buffer, sizeof(buffer), 0, NULL, NULL);
+		int size = recvfrom(sSYNetPeerSocket, buffer, sizeof(buffer), 0, NULL, NULL);
 
 		if (size < 0)
 		{
-			if ((errno != EAGAIN) && (errno != EWOULDBLOCK))
+			if (syNetPeerIsWouldBlockError(syNetPeerGetLastSocketError()) == FALSE)
 			{
 				sSYNetPeerPacketsDropped++;
 			}
@@ -1166,6 +1271,61 @@ void syNetPeerReceiveRemoteInput(void)
 		syNetPeerHandlePacket(buffer, (s32)size);
 	}
 #endif
+}
+
+u32 sSYNetPeerInputWaitTimeoutCount;
+u32 sSYNetPeerInputWaitLastLogTick;
+
+sb32 syNetPeerWaitForRemoteTick(u32 tick)
+{
+#ifdef SYNETPEER_HAS_SOCKETS
+	u32 waited = 0;
+	u32 next_resend = 0;
+
+	if ((sSYNetPeerIsActive == FALSE) || (sSYNetPeerIsOnlineSession == FALSE))
+	{
+		return TRUE;
+	}
+	if (syNetPeerCheckBattleExecutionReady() == FALSE)
+	{
+		return FALSE;
+	}
+	while (syNetInputHasRemoteFrame(sSYNetPeerRemotePlayer, tick) == FALSE)
+	{
+		syNetPeerReceiveRemoteInput();
+
+		if (syNetInputHasRemoteFrame(sSYNetPeerRemotePlayer, tick) != FALSE)
+		{
+			break;
+		}
+		if (waited >= next_resend)
+		{
+			syNetPeerSendLocalInput();
+			next_resend = waited + SYNETPEER_INPUT_WAIT_RESEND_USECS;
+		}
+		if (waited >= SYNETPEER_INPUT_WAIT_TIMEOUT_USECS)
+		{
+			sSYNetPeerInputWaitTimeoutCount++;
+
+			if ((tick - sSYNetPeerInputWaitLastLogTick) >= SYNETPEER_BARRIER_LOG_INTERVAL)
+			{
+				sSYNetPeerInputWaitLastLogTick = tick;
+				port_log("SSB64 NetPeer: input wait timeout role=%s tick=%u highest_remote=%u timeouts=%u\n",
+				         (sSYNetPeerBootstrapIsHost != FALSE) ? "host" : "client", tick,
+				         sSYNetPeerHighestRemoteTick, sSYNetPeerInputWaitTimeoutCount);
+			}
+			return FALSE;
+		}
+		syNetPeerSleepMicros(SYNETPEER_INPUT_WAIT_STEP_USECS);
+		waited += SYNETPEER_INPUT_WAIT_STEP_USECS;
+	}
+	if (waited >= SYNETPEER_INPUT_WAIT_WARN_USECS)
+	{
+		port_log("SSB64 NetPeer: input hold role=%s tick=%u waited_us=%u\n",
+		         (sSYNetPeerBootstrapIsHost != FALSE) ? "host" : "client", tick, waited);
+	}
+#endif
+	return TRUE;
 }
 
 #ifdef PORT
@@ -1316,7 +1476,7 @@ void syNetPeerReleaseBattleBarrier(const char *reason)
 
 void syNetPeerUpdateStartBarrier(void)
 {
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 	if ((sSYNetPeerBattleBarrierEnabled == FALSE) || (sSYNetPeerBattleBarrierReleased != FALSE))
 	{
 		return;
@@ -1344,6 +1504,12 @@ void syNetPeerUpdateStartBarrier(void)
 			sSYNetPeerBattleStartRepeatFrames = SYNETPEER_BATTLE_START_REPEAT_FRAMES;
 			syNetPeerReleaseBattleBarrier("host-start");
 		}
+	}
+	else if ((sSYNetPeerIsOnlineSession != FALSE) &&
+	         (sSYNetPeerBattleBarrierWaitFrames >= SYNETPEER_BATTLE_BARRIER_TIMEOUT_FRAMES))
+	{
+		sSYNetPeerBattleStartRepeatFrames = SYNETPEER_BATTLE_START_REPEAT_FRAMES;
+		syNetPeerReleaseBattleBarrier("timeout");
 	}
 	syNetPeerLogBarrierWait();
 #endif
@@ -1389,7 +1555,7 @@ void syNetPeerUpdate(void)
 
 void syNetPeerStopVSSession(void)
 {
-#if defined(PORT) && !defined(_WIN32)
+#ifdef SYNETPEER_HAS_SOCKETS
 	if (sSYNetPeerIsActive != FALSE)
 	{
 		port_log("SSB64 NetPeer: VS session stop sent=%u recv=%u dropped=%u staged=%u late=%u checksum=0x%08X\n",
@@ -1399,4 +1565,420 @@ void syNetPeerStopVSSession(void)
 	syNetPeerCloseSocket();
 #endif
 	sSYNetPeerIsActive = FALSE;
+
+	/* An online match is one battle long: drop the configuration with it so a
+	 * following local VS battle does not inherit a dead peer. */
+	if (sSYNetPeerIsOnlineSession != FALSE)
+	{
+		sSYNetPeerIsOnlineSession = FALSE;
+		sSYNetPeerIsEnabled = FALSE;
+		sSYNetPeerIsConfigured = FALSE;
+		sSYNetPeerBootstrapIsEnabled = FALSE;
+		sSYNetPeerBootstrapIsHost = FALSE;
+		syNetPeerResetBattleBarrier();
+	}
+}
+
+// // // // // // // // // // // //
+//                               //
+//       ONLINE SESSION          //
+//                               //
+// // // // // // // // // // // //
+
+/* VS Mode "Online" path. The port layer owns matchmaking; this side owns the
+ * match: one shared battle configuration, then the same per-tick input
+ * exchange the debug P2P transport uses. The host decides rules, stage and
+ * its own fighter; the peer contributes only the fighter it picked. */
+
+s32 sSYNetPeerOnlineFighter = nFTKindMario;
+s32 sSYNetPeerOnlineStage = nGRKindCastle;
+
+void syNetPeerResetBattleBarrier(void)
+{
+	sSYNetPeerBootstrapMetadataApplied = FALSE;
+	sSYNetPeerBootstrapPeerReady = FALSE;
+	sSYNetPeerBootstrapStartReceived = FALSE;
+	sSYNetPeerBattleLocalReady = FALSE;
+	sSYNetPeerBattlePeerReady = FALSE;
+	sSYNetPeerBattleStartSent = FALSE;
+	sSYNetPeerBattleStartReceived = FALSE;
+	sSYNetPeerBattleBarrierReleased = TRUE;
+	sSYNetPeerBattleBarrierWaitFrames = 0;
+	sSYNetPeerBattleStartRepeatFrames = 0;
+	sSYNetPeerExecutionHoldFrames = 0;
+	sSYNetPeerExecutionBeginLogged = FALSE;
+}
+
+sb32 syNetPeerIsOnlineSessionActive(void)
+{
+	return sSYNetPeerIsOnlineSession;
+}
+
+void syNetPeerSetOnlineFighter(s32 fighter_kind)
+{
+	sSYNetPeerOnlineFighter = fighter_kind;
+}
+
+s32 syNetPeerGetOnlineFighter(void)
+{
+	return sSYNetPeerOnlineFighter;
+}
+
+void syNetPeerSetOnlineStage(s32 stage_kind)
+{
+	sSYNetPeerOnlineStage = stage_kind;
+}
+
+s32 syNetPeerGetOnlineStage(void)
+{
+	return sSYNetPeerOnlineStage;
+}
+
+sb32 syNetPeerStartOnlineSession(s32 local_player, s32 remote_player, const char *bind_address,
+                                 const char *peer_address, sb32 is_host, u32 input_delay)
+{
+	syNetPeerStopVSSession();
+	syNetPeerResetBattleBarrier();
+
+#ifdef SYNETPEER_HAS_SOCKETS
+	if ((local_player < 0) || (local_player >= MAXCONTROLLERS) ||
+		(remote_player < 0) || (remote_player >= MAXCONTROLLERS) ||
+		(local_player == remote_player))
+	{
+		port_log("SSB64 NetPeer: online session rejected local=%d remote=%d\n", local_player, remote_player);
+		return FALSE;
+	}
+	if ((syNetPeerParseIPv4Address(bind_address, &sSYNetPeerBindAddress) == FALSE) ||
+		(syNetPeerParseIPv4Address(peer_address, &sSYNetPeerPeerAddress) == FALSE))
+	{
+		port_log("SSB64 NetPeer: online session rejected bind=%s peer=%s\n",
+		         (bind_address != NULL) ? bind_address : "(null)",
+		         (peer_address != NULL) ? peer_address : "(null)");
+		return FALSE;
+	}
+	sSYNetPeerLocalPlayer = local_player;
+	sSYNetPeerRemotePlayer = remote_player;
+	sSYNetPeerInputDelay = input_delay;
+	sSYNetPeerSessionID = SYNETPEER_DEFAULT_SESSION_ID;
+	sSYNetPeerIsEnabled = TRUE;
+	sSYNetPeerIsConfigured = TRUE;
+	sSYNetPeerIsActive = FALSE;
+	/* The battle start barrier only engages for bootstrap-style sessions; the
+	 * online match needs it so both peers begin on netinput tick 0. */
+	sSYNetPeerBootstrapIsEnabled = TRUE;
+	sSYNetPeerBootstrapIsHost = is_host;
+	sSYNetPeerIsOnlineSession = TRUE;
+
+	port_log("SSB64 NetPeer: online session begin role=%s local=%d remote=%d delay=%u bind=%s peer=%s\n",
+	         (is_host != FALSE) ? "host" : "client", local_player, remote_player,
+	         input_delay, bind_address, peer_address);
+	return TRUE;
+#else
+	return FALSE;
+#endif
+}
+
+void syNetPeerStopOnlineSession(void)
+{
+	if (sSYNetPeerIsOnlineSession == FALSE)
+	{
+		return;
+	}
+	syNetPeerStopVSSession();
+	syNetPeerResetBattleBarrier();
+	sSYNetPeerIsOnlineSession = FALSE;
+	sSYNetPeerIsEnabled = FALSE;
+	sSYNetPeerIsConfigured = FALSE;
+	sSYNetPeerBootstrapIsEnabled = FALSE;
+	sSYNetPeerBootstrapIsHost = FALSE;
+
+#ifdef PORT
+	port_log("SSB64 NetPeer: online session end\n");
+#endif
+}
+
+#ifdef SYNETPEER_HAS_SOCKETS
+void syNetPeerOnlineSendMetadata(const SYNetInputReplayMetadata *metadata)
+{
+	u8 buffer[SYNETPEER_BOOTSTRAP_PACKET_BYTES];
+	u8 *cursor = buffer;
+	u32 checksum;
+
+	syNetPeerWriteU32(&cursor, SYNETPEER_MAGIC);
+	syNetPeerWriteU16(&cursor, SYNETPEER_VERSION);
+	syNetPeerWriteU16(&cursor, SYNETPEER_PACKET_MATCH_CONFIG);
+	syNetPeerWriteU32(&cursor, sSYNetPeerSessionID);
+	syNetPeerWriteMetadata(&cursor, metadata);
+	checksum = syNetPeerChecksumBytes(buffer, cursor - buffer);
+	syNetPeerWriteU32(&cursor, checksum);
+	syNetPeerSendBytes(buffer, SYNETPEER_BOOTSTRAP_PACKET_BYTES);
+}
+
+/* Drain the online sync socket. Returns TRUE and fills out_metadata when a
+ * MATCH_CONFIG arrived; READY / START raise the matching flags. */
+sb32 syNetPeerOnlinePoll(SYNetInputReplayMetadata *out_metadata, sb32 *out_peer_ready, sb32 *out_start)
+{
+	u8 buffer[SYNETPEER_BOOTSTRAP_PACKET_BYTES];
+	SYNetInputReplayMetadata metadata;
+	const u8 *cursor;
+	u32 checksum;
+	u32 expected_checksum;
+	u32 magic;
+	u32 session_id;
+	u16 version;
+	sb32 got_metadata = FALSE;
+
+	while (TRUE)
+	{
+		int size = recvfrom(sSYNetPeerSocket, buffer, sizeof(buffer), 0, NULL, NULL);
+
+		if (size < 0)
+		{
+			if (syNetPeerIsWouldBlockError(syNetPeerGetLastSocketError()) == FALSE)
+			{
+				sSYNetPeerPacketsDropped++;
+			}
+			break;
+		}
+		cursor = buffer;
+
+		if (size == SYNETPEER_CONTROL_PACKET_BYTES)
+		{
+			u16 packet_type;
+
+			expected_checksum = syNetPeerChecksumBytes(buffer, SYNETPEER_CONTROL_PACKET_BYTES - 4);
+			magic = syNetPeerReadU32(&cursor);
+			version = syNetPeerReadU16(&cursor);
+			packet_type = syNetPeerReadU16(&cursor);
+			session_id = syNetPeerReadU32(&cursor);
+			checksum = syNetPeerReadU32(&cursor);
+
+			if ((magic != SYNETPEER_MAGIC) || (version != SYNETPEER_VERSION) ||
+				(session_id != sSYNetPeerSessionID) || (checksum != expected_checksum))
+			{
+				sSYNetPeerPacketsDropped++;
+				continue;
+			}
+			if (packet_type == SYNETPEER_PACKET_READY)
+			{
+				*out_peer_ready = TRUE;
+			}
+			else if (packet_type == SYNETPEER_PACKET_START)
+			{
+				*out_start = TRUE;
+			}
+			continue;
+		}
+		if (size != SYNETPEER_BOOTSTRAP_PACKET_BYTES)
+		{
+			sSYNetPeerPacketsDropped++;
+			continue;
+		}
+		expected_checksum = syNetPeerChecksumBytes(buffer, SYNETPEER_BOOTSTRAP_PACKET_BYTES - 4);
+		magic = syNetPeerReadU32(&cursor);
+		version = syNetPeerReadU16(&cursor);
+		(void)syNetPeerReadU16(&cursor);
+		session_id = syNetPeerReadU32(&cursor);
+		syNetPeerReadMetadata(&cursor, &metadata);
+		checksum = syNetPeerReadU32(&cursor);
+
+		if ((magic != SYNETPEER_MAGIC) || (version != SYNETPEER_VERSION) ||
+			(session_id != sSYNetPeerSessionID) || (checksum != expected_checksum) ||
+			(syNetPeerCheckMetadata(&metadata) == FALSE))
+		{
+			sSYNetPeerPacketsDropped++;
+			continue;
+		}
+		*out_metadata = metadata;
+		got_metadata = TRUE;
+	}
+	return got_metadata;
+}
+#endif
+
+void syNetPeerApplyOnlineBattleMetadata(const SYNetInputReplayMetadata *metadata)
+{
+	sSYNetPeerBootstrapMetadata = *metadata;
+	syNetReplayApplyBattleMetadata(metadata);
+	syUtilsSetRandomSeed(metadata->rng_seed);
+	gSCManagerSceneData.gkind = (u8)metadata->stage_kind;
+	gSCManagerSceneData.scene_prev = nSCKindVSMode;
+	gSCManagerSceneData.scene_curr = nSCKindVSBattle;
+	sSYNetPeerBootstrapMetadataApplied = TRUE;
+}
+
+/* Non-blocking: TRUE when the host already started sending its battle
+ * configuration. The peer uses it as the "host pressed START" signal; the
+ * packet it consumes is redundant because the host keeps resending until the
+ * peer answers READY. */
+sb32 syNetPeerOnlineHasPendingConfig(void)
+{
+#ifdef SYNETPEER_HAS_SOCKETS
+	SYNetInputReplayMetadata metadata;
+	sb32 peer_ready = FALSE;
+	sb32 start_received = FALSE;
+
+	if ((sSYNetPeerIsOnlineSession == FALSE) || (sSYNetPeerBootstrapIsHost != FALSE))
+	{
+		return FALSE;
+	}
+	if (syNetPeerOpenSocket() == FALSE)
+	{
+		return FALSE;
+	}
+	return syNetPeerOnlinePoll(&metadata, &peer_ready, &start_received);
+#else
+	return FALSE;
+#endif
+}
+
+sb32 syNetPeerSyncOnlineBattle(void)
+{
+#ifdef SYNETPEER_HAS_SOCKETS
+	SYNetInputReplayMetadata local_metadata;
+	SYNetInputReplayMetadata merged_metadata;
+	SYNetInputReplayMetadata received_metadata;
+	sb32 has_received = FALSE;
+	sb32 peer_ready = FALSE;
+	sb32 start_received = FALSE;
+	s32 i;
+
+	if (sSYNetPeerIsOnlineSession == FALSE)
+	{
+		return FALSE;
+	}
+	if (syNetPeerOpenSocket() == FALSE)
+	{
+		return FALSE;
+	}
+	sSYNetPeerIsActive = TRUE;
+
+	/* Rules come from the VS Mode screen the player just confirmed; the
+	 * stage and this peer's fighter come from the online lobby. */
+	syNetReplayCaptureBattleMetadata(&gSCManagerTransferBattleState, &local_metadata);
+	local_metadata.scene_kind = nSCKindVSBattle;
+	local_metadata.player_count = 2;
+	local_metadata.game_type = nSCBattleGameTypeRoyal;
+	local_metadata.is_stage_select = FALSE;
+	local_metadata.stage_kind = (u32)sSYNetPeerOnlineStage;
+	local_metadata.item_switch = local_metadata.item_appearance_rate;
+	local_metadata.player_kinds[sSYNetPeerLocalPlayer] = nFTPlayerKindMan;
+	local_metadata.fighter_kinds[sSYNetPeerLocalPlayer] = (u8)sSYNetPeerOnlineFighter;
+	local_metadata.costumes[sSYNetPeerLocalPlayer] = 0;
+	local_metadata.shades[sSYNetPeerLocalPlayer] = 0;
+	local_metadata.teams[sSYNetPeerLocalPlayer] = (u8)sSYNetPeerLocalPlayer;
+	local_metadata.handicaps[sSYNetPeerLocalPlayer] = 9;
+	local_metadata.levels[sSYNetPeerLocalPlayer] = 3;
+	local_metadata.rng_seed = syUtilsRandSeed();
+
+	merged_metadata = local_metadata;
+
+	if (sSYNetPeerBootstrapIsHost != FALSE)
+	{
+		s32 remote = sSYNetPeerRemotePlayer;
+
+		/* Placeholder until the peer reports its pick. */
+		merged_metadata.player_kinds[remote] = nFTPlayerKindMan;
+		merged_metadata.fighter_kinds[remote] = (u8)((sSYNetPeerOnlineFighter == nFTKindMario) ? nFTKindFox : nFTKindMario);
+		merged_metadata.costumes[remote] = 0;
+		merged_metadata.shades[remote] = 0;
+		merged_metadata.teams[remote] = (u8)remote;
+		merged_metadata.handicaps[remote] = 9;
+		merged_metadata.levels[remote] = 3;
+
+		port_log("SSB64 NetPeer: online sync host waiting for peer pick\n");
+
+		for (i = 0; (i < SYNETPEER_BOOTSTRAP_RETRY_COUNT) && (peer_ready == FALSE); i++)
+		{
+			syNetPeerOnlineSendMetadata(&merged_metadata);
+
+			if (syNetPeerOnlinePoll(&received_metadata, &peer_ready, &start_received) != FALSE)
+			{
+				merged_metadata.player_kinds[remote] = received_metadata.player_kinds[remote];
+				merged_metadata.fighter_kinds[remote] = received_metadata.fighter_kinds[remote];
+				merged_metadata.costumes[remote] = received_metadata.costumes[remote];
+				merged_metadata.shades[remote] = received_metadata.shades[remote];
+				merged_metadata.teams[remote] = received_metadata.teams[remote];
+				merged_metadata.handicaps[remote] = received_metadata.handicaps[remote];
+				merged_metadata.levels[remote] = received_metadata.levels[remote];
+				has_received = TRUE;
+			}
+			syNetPeerSleepBootstrapRetry();
+		}
+		if ((peer_ready == FALSE) || (has_received == FALSE))
+		{
+			port_log("SSB64 NetPeer: online sync host timed out ready=%d config=%d\n", peer_ready, has_received);
+			syNetPeerStopVSSession();
+			return FALSE;
+		}
+		/* Redundant copies: the final config must land before START. */
+		for (i = 0; i < 6; i++)
+		{
+			syNetPeerOnlineSendMetadata(&merged_metadata);
+		}
+		for (i = 0; i < 6; i++)
+		{
+			syNetPeerSendControlPacket(SYNETPEER_PACKET_START);
+		}
+	}
+	else
+	{
+		s32 local = sSYNetPeerLocalPlayer;
+
+		port_log("SSB64 NetPeer: online sync client waiting for host config\n");
+
+		for (i = 0; (i < SYNETPEER_BOOTSTRAP_RETRY_COUNT) && (start_received == FALSE); i++)
+		{
+			syNetPeerOnlineSendMetadata(&local_metadata);
+
+			if (syNetPeerOnlinePoll(&received_metadata, &peer_ready, &start_received) != FALSE)
+			{
+				merged_metadata = received_metadata;
+				has_received = TRUE;
+			}
+			if (start_received == FALSE)
+			{
+				syNetPeerSendControlPacket(SYNETPEER_PACKET_READY);
+			}
+			syNetPeerSleepBootstrapRetry();
+		}
+		/* Grace window for a merged config that arrived after START. */
+		for (i = 0; i < 40; i++)
+		{
+			sb32 unneeded_ready = FALSE;
+			sb32 unneeded_start = FALSE;
+
+			if (syNetPeerOnlinePoll(&received_metadata, &unneeded_ready, &unneeded_start) != FALSE)
+			{
+				merged_metadata = received_metadata;
+				has_received = TRUE;
+
+				if (received_metadata.player_kinds[local] == nFTPlayerKindMan)
+				{
+					break;
+				}
+			}
+			syNetPeerSleepMicros(1000);
+		}
+		if ((has_received == FALSE) || (start_received == FALSE))
+		{
+			port_log("SSB64 NetPeer: online sync client timed out ready=%d config=%d start=%d\n",
+			         peer_ready, has_received, start_received);
+			syNetPeerStopVSSession();
+			return FALSE;
+		}
+	}
+
+	syNetPeerApplyOnlineBattleMetadata(&merged_metadata);
+
+	port_log("SSB64 NetPeer: online sync done role=%s stage=%u p0=%u/%u p1=%u/%u seed=%u\n",
+	         (sSYNetPeerBootstrapIsHost != FALSE) ? "host" : "client",
+	         merged_metadata.stage_kind,
+	         merged_metadata.player_kinds[0], merged_metadata.fighter_kinds[0],
+	         merged_metadata.player_kinds[1], merged_metadata.fighter_kinds[1],
+	         merged_metadata.rng_seed);
+	return TRUE;
+#else
+	return FALSE;
+#endif
 }

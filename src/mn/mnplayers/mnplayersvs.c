@@ -15,6 +15,20 @@ extern char *getenv(const char *name);
 extern int atoi(const char *str);
 extern float port_widescreen_clip_x_scale(void);
 #include "fighter_registry.h"
+/* Online matchmaking (port/netplay). */
+extern int port_netplay_is_online_mode(void);
+extern void port_netplay_set_online_mode(int enabled);
+extern void port_netplay_set_online_fighter(int fighter_kind);
+extern int port_netplay_online_can_start(void);
+extern int port_netplay_online_is_paired(void);
+extern int port_netplay_online_get_remote_fighter(void);
+extern int port_netplay_online_get_local_seat(void);
+extern int port_netplay_online_get_stage(void);
+extern void port_netplay_online_clear_ready(void);
+extern int port_netplay_online_is_local_ready(void);
+extern int port_netplay_online_is_remote_ready(void);
+extern int port_netplay_online_consume_peer_lost(void);
+void mnPlayersVSResumeSlotProcesses(void);
 #endif
 
 
@@ -38,6 +52,8 @@ u32 dMNPlayersVSFileIDs[/* */] =
 	/* [7] Classic Co-op: difficulty text sprites for the classic-context
 	 * selector (same file the 1P CSS loads as its slot 6). */
 	, llMNPlayersDifficultyFileID
+	/* [8] Online matchmaking status text glyphs. */
+	, llMNCommonFontsFileID
 #endif
 };
 
@@ -132,6 +148,16 @@ LBFileNode sMNPlayersVSStatusBuffer[256];
 
 // 0x8013C4A0
 void *sMNPlayersVSFiles[ARRAY_COUNT(dMNPlayersVSFileIDs)];
+
+#ifdef PORT
+static GObj *sMNPlayersVSOnlineStatusGObj;
+static s32 sMNPlayersVSOnlineStatusState;
+static s32 sMNPlayersVSOnlineStatusDots;
+static s32 sMNPlayersVSOnlineStatusTimer;
+static s32 sMNPlayersVSOnlineStatusReadyLocal;
+static s32 sMNPlayersVSOnlineStatusReadyRemote;
+static s32 sMNPlayersVSOnlineStatusLostTimer;
+#endif
 
 // // // // // // // // // // // //
 //                               //
@@ -1606,6 +1632,203 @@ sb32 mnPlayersVSCheckClassicLevelArrowPress(GObj *gobj)
 }
 #endif /* PORT */
 
+#ifdef PORT
+/* Online matchmaking indicator: "FINDING PLAYER..." while searching and
+ * "PLAYER FOUND" once a peer has been matched. */
+static f32 mnPlayersVSOnlineStatusMakeString(GObj *gobj, const char *str, f32 x, f32 y)
+{
+	intptr_t offsets[/* */] =
+	{
+		llMNCommonFontsLetterASprite, llMNCommonFontsLetterBSprite,
+		llMNCommonFontsLetterCSprite, llMNCommonFontsLetterDSprite,
+		llMNCommonFontsLetterESprite, llMNCommonFontsLetterFSprite,
+		llMNCommonFontsLetterGSprite, llMNCommonFontsLetterHSprite,
+		llMNCommonFontsLetterISprite, llMNCommonFontsLetterJSprite,
+		llMNCommonFontsLetterKSprite, llMNCommonFontsLetterLSprite,
+		llMNCommonFontsLetterMSprite, llMNCommonFontsLetterNSprite,
+		llMNCommonFontsLetterOSprite, llMNCommonFontsLetterPSprite,
+		llMNCommonFontsLetterQSprite, llMNCommonFontsLetterRSprite,
+		llMNCommonFontsLetterSSprite, llMNCommonFontsLetterTSprite,
+		llMNCommonFontsLetterUSprite, llMNCommonFontsLetterVSprite,
+		llMNCommonFontsLetterWSprite, llMNCommonFontsLetterXSprite,
+		llMNCommonFontsLetterYSprite, llMNCommonFontsLetterZSprite
+	};
+	SObj *sobj;
+	f32 start_x = x;
+	s32 i;
+
+	for (i = 0; str[i] != '\0'; i++)
+	{
+		if (str[i] == ' ')
+		{
+			start_x += 4.0F;
+			continue;
+		}
+		if (str[i] == '.')
+		{
+			sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[8], llMNCommonFontsSymbolPeriodSprite));
+			sobj->pos.y = y + 4.0F;
+		}
+		else
+		{
+			sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[8], offsets[str[i] - 'A']));
+			sobj->pos.y = y;
+		}
+		sobj->pos.x = start_x;
+		sobj->sprite.attr &= ~SP_FASTCOPY;
+		sobj->sprite.attr |= SP_TRANSPARENT;
+		sobj->sprite.red = 0xFF;
+		sobj->sprite.green = 0xFF;
+		sobj->sprite.blue = 0xFF;
+		start_x += sobj->sprite.width + 1.0F;
+	}
+	return start_x;
+}
+
+static void mnPlayersVSMakeOnlineStatus(void)
+{
+	CObj *cobj;
+	GObj *gobj;
+
+	if (port_netplay_is_online_mode() == FALSE)
+	{
+		return;
+	}
+	cobj = CObjGetStruct
+	(
+		gcMakeCameraGObj
+		(
+			1,
+			NULL,
+			1,
+			GOBJ_PRIORITY_DEFAULT,
+			lbCommonDrawSprite,
+			60,
+			COBJ_MASK_DLLINK(39),
+			~0,
+			FALSE,
+			nGCProcessKindFunc,
+			NULL,
+			1,
+			FALSE
+		)
+	);
+	syRdpSetViewport(&cobj->viewport, 10.0F, 10.0F, 310.0F, 230.0F);
+
+	sMNPlayersVSOnlineStatusGObj = gobj = gcMakeGObjSPAfter(0, NULL, 4, GOBJ_PRIORITY_DEFAULT);
+	gcAddGObjDisplay(gobj, lbCommonDrawSObjAttr, 39, GOBJ_PRIORITY_DEFAULT, ~0);
+	sMNPlayersVSOnlineStatusState = -1;
+	sMNPlayersVSOnlineStatusDots = -1;
+	sMNPlayersVSOnlineStatusTimer = 0;
+	sMNPlayersVSOnlineStatusReadyLocal = -1;
+	sMNPlayersVSOnlineStatusReadyRemote = -1;
+	sMNPlayersVSOnlineStatusLostTimer = 0;
+}
+
+static void mnPlayersVSUpdateOnlineStatus(void)
+{
+	static const char *search_text[4] =
+	{
+		"FINDING PLAYER", "FINDING PLAYER.", "FINDING PLAYER..", "FINDING PLAYER..."
+	};
+	static const char *again_text[4] =
+	{
+		"SEARCHING AGAIN", "SEARCHING AGAIN.", "SEARCHING AGAIN..", "SEARCHING AGAIN..."
+	};
+	GObj *gobj = sMNPlayersVSOnlineStatusGObj;
+	s32 paired;
+	s32 dots;
+	s32 status;
+	s32 local_ready;
+	s32 remote_ready;
+	const char *text;
+
+	if ((gobj == NULL) || (port_netplay_is_online_mode() == FALSE))
+	{
+		return;
+	}
+	if (port_netplay_online_consume_peer_lost() != 0)
+	{
+		sMNPlayersVSOnlineStatusLostTimer = 180;
+		if (sMNPlayersVSIsStart != FALSE)
+		{
+			port_netplay_online_clear_ready();
+			sMNPlayersVSIsStart = FALSE;
+			sMNPlayersVSStartProceedWait = 0;
+			mnPlayersVSResumeSlotProcesses();
+		}
+	}
+	sMNPlayersVSOnlineStatusTimer++;
+	if (sMNPlayersVSOnlineStatusLostTimer > 0)
+	{
+		sMNPlayersVSOnlineStatusLostTimer--;
+	}
+	paired = (port_netplay_online_is_paired() != 0) ? 1 : 0;
+	local_ready = (port_netplay_online_is_local_ready() != 0) ? 1 : 0;
+	remote_ready = (port_netplay_online_is_remote_ready() != 0) ? 1 : 0;
+	dots = (sMNPlayersVSOnlineStatusTimer / 20) & 3;
+	if (paired != 0)
+	{
+		status = 1;
+		sMNPlayersVSOnlineStatusLostTimer = 0;
+	}
+	else if (sMNPlayersVSOnlineStatusLostTimer > 0)
+	{
+		status = 2;
+	}
+	else status = 0;
+
+	if ((status == sMNPlayersVSOnlineStatusState) &&
+		(local_ready == sMNPlayersVSOnlineStatusReadyLocal) &&
+		(remote_ready == sMNPlayersVSOnlineStatusReadyRemote) &&
+		((status == 1) || (dots == sMNPlayersVSOnlineStatusDots)))
+	{
+		return;
+	}
+	sMNPlayersVSOnlineStatusState = status;
+	sMNPlayersVSOnlineStatusDots = dots;
+	sMNPlayersVSOnlineStatusReadyLocal = local_ready;
+	sMNPlayersVSOnlineStatusReadyRemote = remote_ready;
+	gcRemoveSObjAll(gobj);
+
+	{
+		f32 x = 14.0F;
+		const f32 y = 219.0F;
+
+		if (status == 0)
+		{
+			text = search_text[dots];
+		}
+		else if (status == 1)
+		{
+			text = "PLAYER FOUND";
+		}
+		else text = "OPPONENT LOST";
+		x = mnPlayersVSOnlineStatusMakeString(gobj, text, x, y);
+		if (status == 2)
+		{
+			x = mnPlayersVSOnlineStatusMakeString(gobj, " ", x, y);
+			x = mnPlayersVSOnlineStatusMakeString(gobj, again_text[dots], x, y);
+		}
+		else
+		{
+			x = mnPlayersVSOnlineStatusMakeString(gobj, " ", x, y);
+			if (local_ready != 0)
+			{
+				x = mnPlayersVSOnlineStatusMakeString(gobj, "YOU READY", x, y);
+			}
+			else x = mnPlayersVSOnlineStatusMakeString(gobj, "YOU NOT READY", x, y);
+			x = mnPlayersVSOnlineStatusMakeString(gobj, " ", x, y);
+			if (remote_ready != 0)
+			{
+				x = mnPlayersVSOnlineStatusMakeString(gobj, "OPP READY", x, y);
+			}
+			else x = mnPlayersVSOnlineStatusMakeString(gobj, "OPP NOT READY", x, y);
+		}
+	}
+}
+#endif
+
 // 0x801343B0
 void mnPlayersVSMakeLabels(void)
 {
@@ -2820,6 +3043,17 @@ sb32 mnPlayersVSCheckPlayerKindSelect(GObj *gobj, s32 player, s32 select_player)
 {
 	s32 pkind;
 
+#ifdef PORT
+	/* Online: this machine always plays the one human seat. The HMN/CPU/NOT
+	 * button is inert so the solo CSS cannot turn the player into a CPU.
+	 * Only consume the A press when the cursor is on that button; returning
+	 * TRUE everywhere would also block fighter select and the game-mode,
+	 * stock/time and back clicks. */
+	if (port_netplay_is_online_mode())
+	{
+		return mnPlayersVSCheckPlayerKindSelectInRange(gobj, select_player);
+	}
+#endif
 	if (mnPlayersVSCheckPlayerKindSelectInRange(gobj, select_player))
 	{
 		if (sMNPlayersVSControllerOrders[select_player] == -1)
@@ -3596,6 +3830,21 @@ void mnPlayersVSRecallPuck(s32 player)
 // 0x801380F4
 void mnPlayersVSBackToVSMode(void)
 {
+#ifdef PORT
+	/* Online character select is not the local VS menu: B cancels the search
+	 * and returns to the mode select screen. */
+	if (port_netplay_is_online_mode())
+	{
+		port_netplay_set_online_mode(0);
+		gSCManagerSceneData.scene_prev = gSCManagerSceneData.scene_curr;
+		gSCManagerSceneData.scene_curr = nSCKindModeSelect;
+
+		mnPlayersVSPauseSlotProcesses();
+		syAudioStopBGMAll();
+		syTaskmanSetLoadScene();
+		return;
+	}
+#endif
 	gSCManagerSceneData.scene_prev = gSCManagerSceneData.scene_curr;
 	gSCManagerSceneData.scene_curr = nSCKindVSMode;
 
@@ -3839,6 +4088,25 @@ classic_arrows_consumed:;
 	{
 		mnPlayersVSSelectFighter(gobj, player, sMNPlayersVSSlots[player].held_player, nMNPlayersSelectButtonA);
 	}
+#ifdef PORT
+	/* Online: B unselects the chosen fighter and stays in the online
+	 * character select. With nothing selected, B leaves Online and stops
+	 * matchmaking. */
+	if ((port_netplay_is_online_mode() != 0) &&
+		(gSYControllerDevices[player].button_tap & B_BUTTON) &&
+		(sMNPlayersVSSlots[player].is_recalling == FALSE))
+	{
+		if (mnPlayersVSCheckManFighterSelected(player) != FALSE)
+		{
+			func_800269C0_275C0(nSYAudioFGMMenuScroll2);
+			mnPlayersVSRecallPuck(player);
+			return;
+		}
+		func_800269C0_275C0(nSYAudioFGMMenuScroll2);
+		mnPlayersVSBackToVSMode();
+		return;
+	}
+#endif
 	if ((gSYControllerDevices[player].button_tap & B_BUTTON) && (mnPlayersVSCheckManFighterSelected(player) != FALSE))
 	{
 		mnPlayersVSRecallPuck(player);
@@ -4600,46 +4868,52 @@ void mnPlayersVSMakeReady(void)
 	gcAddGObjDisplay(gobj, lbCommonDrawSObjAttr, 28, GOBJ_PRIORITY_DEFAULT, ~0);
 	gcAddGObjProcess(gobj, mnPlayersVSReadyProcUpdate, nGCProcessKindFunc, 1);
 
-#if defined(REGION_US)
-	sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[0], llMNPlayersCommonPressTextSprite));
-#else
-	sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[0], llMNPlayersCommonPushTextSprite));
+#ifdef PORT
+	/* Online uses the whole bottom row for its matchmaking/ready line. */
+	if (port_netplay_is_online_mode() == FALSE)
 #endif
-	sobj->sprite.attr &= ~SP_FASTCOPY;
-	sobj->sprite.attr |= SP_TRANSPARENT;
-	sobj->sprite.red = 0xD6;
-	sobj->sprite.green = 0xDD;
-	sobj->sprite.blue = 0xC6;
+	{
 #if defined(REGION_US)
-	sobj->pos.x = 133.0F;
+		sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[0], llMNPlayersCommonPressTextSprite));
 #else
-	sobj->pos.x = 120.0F;
+		sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[0], llMNPlayersCommonPushTextSprite));
 #endif
-	sobj->pos.y = 219.0F;
-	
-	sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[0], llMNPlayersCommonStartTextSprite));
-	sobj->sprite.attr &= ~SP_FASTCOPY;
-	sobj->sprite.attr |= SP_TRANSPARENT;
-	sobj->sprite.red = 0xFF;
-	sobj->sprite.green = 0x56;
-	sobj->sprite.blue = 0x92;
+		sobj->sprite.attr &= ~SP_FASTCOPY;
+		sobj->sprite.attr |= SP_TRANSPARENT;
+		sobj->sprite.red = 0xD6;
+		sobj->sprite.green = 0xDD;
+		sobj->sprite.blue = 0xC6;
 #if defined(REGION_US)
-	sobj->pos.x = 162.0F;
+		sobj->pos.x = 133.0F;
 #else
-	sobj->pos.x = 143.0F;
+		sobj->pos.x = 120.0F;
 #endif
-	sobj->pos.y = 219.0F;
+		sobj->pos.y = 219.0F;
+
+		sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[0], llMNPlayersCommonStartTextSprite));
+		sobj->sprite.attr &= ~SP_FASTCOPY;
+		sobj->sprite.attr |= SP_TRANSPARENT;
+		sobj->sprite.red = 0xFF;
+		sobj->sprite.green = 0x56;
+		sobj->sprite.blue = 0x92;
+#if defined(REGION_US)
+		sobj->pos.x = 162.0F;
+#else
+		sobj->pos.x = 143.0F;
+#endif
+		sobj->pos.y = 219.0F;
 
 #if defined(REGION_JP)
-	sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[0], llMNPlayersCommonButtonTextSprite));
-	sobj->sprite.attr &= ~SP_FASTCOPY;
-	sobj->sprite.attr |= SP_TRANSPARENT;
-	sobj->sprite.red = 0xD6;
-	sobj->sprite.green = 0xDD;
-	sobj->sprite.blue = 0xC6;
-	sobj->pos.x = 171.0F;
-	sobj->pos.y = 219.0F;
+		sobj = lbCommonMakeSObjForGObj(gobj, lbRelocGetFileData(Sprite*, sMNPlayersVSFiles[0], llMNPlayersCommonButtonTextSprite));
+		sobj->sprite.attr &= ~SP_FASTCOPY;
+		sobj->sprite.attr |= SP_TRANSPARENT;
+		sobj->sprite.red = 0xD6;
+		sobj->sprite.green = 0xDD;
+		sobj->sprite.blue = 0xC6;
+		sobj->pos.x = 171.0F;
+		sobj->pos.y = 219.0F;
 #endif
+	}
 }
 
 // 0x8013A0DC
@@ -4812,6 +5086,15 @@ sb32 mnPlayersVSCheckReady(void)
 	sb32 is_ready = TRUE;
 
 #ifdef PORT
+	/* Online: one human seat is the whole match. */
+	if (port_netplay_is_online_mode())
+	{
+		if ((sMNPlayersVSSlots[0].pkind != nFTPlayerKindMan) || (sMNPlayersVSSlots[0].is_fighter_selected == FALSE))
+		{
+			return FALSE;
+		}
+		return mnPlayersVSCheckNoPuckOnPortraitAll();
+	}
 	{
 		/* Classic Co-op context: one confirmed human is enough (a solo
 		 * classic run); count only human slots so a stray CPU toggle can't
@@ -4927,6 +5210,80 @@ void mnPlayersVSSetSceneData(void)
 }
 
 #ifdef PORT
+/* Online handoff: host plays seat 0 and the peer seat 1 on both machines.
+ * The local fighter comes from this machine's solo CSS, the remote fighter
+ * from the matchmaking exchange, and the stage from the shared seed. */
+void mnPlayersVSSetSceneDataOnline(void)
+{
+	s32 i;
+	s32 local_seat = port_netplay_online_get_local_seat();
+	s32 remote_seat = (local_seat == 0) ? 1 : 0;
+	s32 remote_fighter = port_netplay_online_get_remote_fighter();
+	s32 stage = port_netplay_online_get_stage();
+	SCBattleState *battle_state = &gSCManagerTransferBattleState;
+
+	battle_state->is_stage_select = FALSE;
+	battle_state->is_team_battle = FALSE;
+	battle_state->is_team_attack = FALSE;
+	battle_state->game_rules = sMNPlayersVSGameRule;
+	battle_state->time_limit = sMNPlayersVSTimeValue;
+	battle_state->stocks = sMNPlayersVSStockValue;
+	battle_state->item_toggles = 0;
+	battle_state->item_appearance_rate = nSCBattleItemSwitchNone;
+	battle_state->gkind = (u8)stage;
+	gSCManagerSceneData.gkind = (u8)stage;
+
+	for (i = 0; i < GMCOMMON_PLAYERS_MAX; i++)
+	{
+		battle_state->players[i].player = i;
+		battle_state->players[i].team = i;
+		battle_state->players[i].pkind = nFTPlayerKindNot;
+		battle_state->players[i].fkind = nFTKindNull;
+		battle_state->players[i].costume = 0;
+		battle_state->players[i].shade = 0;
+		battle_state->players[i].color = GMCOMMON_PLAYERS_MAX;
+		battle_state->players[i].tag = GMCOMMON_PLAYERS_MAX;
+		battle_state->players[i].handicap = 9;
+		battle_state->players[i].level = 3;
+		battle_state->players[i].is_single_stockicon =
+		(battle_state->game_rules & SCBATTLE_GAMERULE_TIME) ? TRUE : FALSE;
+	}
+	battle_state->players[local_seat].pkind = nFTPlayerKindMan;
+	battle_state->players[local_seat].fkind = sMNPlayersVSSlots[0].fkind;
+	battle_state->players[local_seat].costume = sMNPlayersVSSlots[0].costume;
+	battle_state->players[local_seat].shade = sMNPlayersVSSlots[0].shade;
+	battle_state->players[local_seat].color = local_seat;
+	battle_state->players[local_seat].tag = local_seat;
+
+	battle_state->players[remote_seat].pkind = nFTPlayerKindMan;
+	battle_state->players[remote_seat].fkind = (u8)remote_fighter;
+	battle_state->players[remote_seat].costume = 0;
+	battle_state->players[remote_seat].shade = 0;
+	battle_state->players[remote_seat].color = remote_seat;
+	battle_state->players[remote_seat].tag = remote_seat;
+
+	battle_state->pl_count = 2;
+	battle_state->cp_count = 0;
+
+	gSCManagerSceneData.scene_curr = nSCKindVSBattle;
+}
+
+/* Return to the Online character select after a battle: search again from a
+ * clean state and clear every fighter/ready flag. */
+void mnPlayersVSOnlinePrepareReentry(void)
+{
+	port_netplay_set_online_mode(1);
+	gSCManagerTransferBattleState.is_reset_players = TRUE;
+	gSCManagerTransferBattleState.is_stage_select = FALSE;
+	gSCManagerTransferBattleState.is_team_battle = FALSE;
+	gSCManagerTransferBattleState.is_team_attack = FALSE;
+	gSCManagerTransferBattleState.game_rules = SCBATTLE_GAMERULE_STOCK;
+	gSCManagerTransferBattleState.time_limit = 8;
+	gSCManagerTransferBattleState.stocks = 2;
+	gSCManagerTransferBattleState.item_toggles = 0;
+	gSCManagerTransferBattleState.item_appearance_rate = nSCBattleItemSwitchNone;
+}
+
 /* Classic Co-op handoff: translate the VS CSS slots into what the 1P game
  * manager reads. The first confirmed human slot becomes P1; the first
  * available other slot (Human or CPU) becomes the co-op partner. */
@@ -5010,6 +5367,23 @@ void mnPlayersVSPauseSlotProcesses(void)
 	}
 }
 
+void mnPlayersVSResumeSlotProcesses(void)
+{
+	s32 i;
+
+	for (i = 0; i < ARRAY_COUNT(sMNPlayersVSSlots); i++)
+	{
+		if (sMNPlayersVSSlots[i].cursor != NULL)
+		{
+			gcResumeGObjProcess(sMNPlayersVSSlots[i].cursor->gobjproc_head);
+		}
+		if (sMNPlayersVSSlots[i].puck != NULL)
+		{
+			gcResumeGObjProcess(sMNPlayersVSSlots[i].puck->gobjproc_head);
+		}
+	}
+}
+
 // 0x8013A920
 void mnPlayersVSFuncRun(GObj *gobj)
 {
@@ -5057,12 +5431,29 @@ void mnPlayersVSFuncRun(GObj *gobj)
 
 	mnPlayersVSUpdateControllerOrders();
 
+#ifdef PORT
+	/* Online: only this machine's seat is active, and it is always human. */
+	if (port_netplay_is_online_mode())
+	{
+		sMNPlayersVSControllerOrders[0] = 0;
+		for (i = 1; i < GMCOMMON_PLAYERS_MAX; i++)
+		{
+			sMNPlayersVSControllerOrders[i] = -1;
+		}
+		mnPlayersVSUpdateOnlineStatus();
+	}
+#endif
+
 	if (sMNPlayersVSTotalTimeTics == sMNPlayersVSReturnTic)
 	{
 		gSCManagerSceneData.scene_prev = gSCManagerSceneData.scene_curr;
 		gSCManagerSceneData.scene_curr = nSCKindTitle;
 
 #ifdef PORT
+		if (port_netplay_is_online_mode())
+		{
+			port_netplay_set_online_mode(0);
+		}
 		{
 			/* Classic Co-op context ends when the CSS idles back to the
 			 * title screen. */
@@ -5081,6 +5472,38 @@ void mnPlayersVSFuncRun(GObj *gobj)
 	}
 	if (sMNPlayersVSIsStart != FALSE)
 	{
+#ifdef PORT
+		/* Online: wait for the peer's fighter, then go straight to the
+		 * battle on the stage both machines derive from the shared seed. */
+		if (port_netplay_is_online_mode())
+		{
+			if (gSYControllerDevices[0].button_tap & B_BUTTON)
+			{
+				func_800269C0_275C0(nSYAudioFGMMenuScroll2);
+				port_netplay_online_clear_ready();
+				sMNPlayersVSIsStart = FALSE;
+				sMNPlayersVSStartProceedWait = 0;
+				mnPlayersVSResumeSlotProcesses();
+				if (mnPlayersVSCheckManFighterSelected(0) != FALSE)
+				{
+					mnPlayersVSRecallPuck(0);
+				}
+				return;
+			}
+			if (sMNPlayersVSStartProceedWait > 0)
+			{
+				sMNPlayersVSStartProceedWait--;
+			}
+			if ((sMNPlayersVSStartProceedWait <= 0) && (port_netplay_online_can_start() != 0))
+			{
+				gSCManagerSceneData.scene_prev = gSCManagerSceneData.scene_curr;
+
+				mnPlayersVSSetSceneDataOnline();
+				syTaskmanSetLoadScene();
+			}
+			return;
+		}
+#endif
 		sMNPlayersVSStartProceedWait--;
 
 		if (sMNPlayersVSStartProceedWait == 0)
@@ -5158,6 +5581,13 @@ void mnPlayersVSFuncRun(GObj *gobj)
 		{
 			if (mnPlayersVSCheckReady() != FALSE)
 			{
+#ifdef PORT
+				/* Send this machine's fighter once the player confirms. */
+				if (port_netplay_is_online_mode())
+				{
+					port_netplay_set_online_fighter(sMNPlayersVSSlots[0].fkind);
+				}
+#endif
 				func_800269C0_275C0(nSYAudioVoicePublicCheer);
 				mnPlayersVSSetIdlePlayerNotAll();
 
@@ -5400,6 +5830,32 @@ void mnPlayersVSInitVars(void)
 		}
 	}
 #endif
+#ifdef PORT
+	{
+		/* Online: one solo human seat, no other players. */
+		if (port_netplay_is_online_mode())
+		{
+			sMNPlayersVSIsTeamBattle = FALSE;
+			for (i = 1; i < GMCOMMON_PLAYERS_MAX; i++)
+			{
+				sMNPlayersVSSlots[i].pkind = nFTPlayerKindNot;
+				sMNPlayersVSSlots[i].fkind = nFTKindNull;
+				sMNPlayersVSSlots[i].is_fighter_selected = FALSE;
+				sMNPlayersVSSlots[i].is_selected = FALSE;
+				sMNPlayersVSSlots[i].holder_player = GMCOMMON_PLAYERS_MAX;
+				sMNPlayersVSSlots[i].held_player = -1;
+			}
+			sMNPlayersVSSlots[0].pkind = nFTPlayerKindMan;
+			sMNPlayersVSSlots[0].fkind = nFTKindNull;
+			sMNPlayersVSSlots[0].is_fighter_selected = FALSE;
+			sMNPlayersVSSlots[0].is_selected = FALSE;
+			sMNPlayersVSSlots[0].is_recalling = FALSE;
+			sMNPlayersVSSlots[0].is_status_selected = FALSE;
+			sMNPlayersVSSlots[0].holder_player = 0;
+			sMNPlayersVSSlots[0].held_player = 0;
+		}
+	}
+#endif
 	sMNPlayersVSFighterMask = gSCManagerBackupData.fighter_mask;
 }
 
@@ -5462,6 +5918,16 @@ void mnPlayersVSFuncStart(void)
 	efParticleInitAll();
 	efManagerInitEffects();
 	mnPlayersVSUpdateControllerOrders();
+#ifdef PORT
+	if (port_netplay_is_online_mode())
+	{
+		sMNPlayersVSControllerOrders[0] = 0;
+		for (i = 1; i < GMCOMMON_PLAYERS_MAX; i++)
+		{
+			sMNPlayersVSControllerOrders[i] = -1;
+		}
+	}
+#endif
 	mnPlayersVSInitVars();
 	ftManagerAllocFighter(FTDATA_FLAG_SUBMOTION, 4);
 
@@ -5489,6 +5955,9 @@ void mnPlayersVSFuncStart(void)
 	mnPlayersVSMakePortraitAll();
 	mnPlayersVSInitSlotAll();
 	mnPlayersVSMakeLabels();
+#ifdef PORT
+	mnPlayersVSMakeOnlineStatus();
+#endif
 	mnPlayersVSMakePuckAdjust();
 	mnPlayersVSMakePuckGlow();
 	mnPlayersVSMakeCostumeSync();

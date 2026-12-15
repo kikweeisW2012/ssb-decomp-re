@@ -263,6 +263,14 @@ void scVSBattleStartBattle(void)
 	syNetInputStartVSSession();
 	syNetReplayStartVSSession(gSCManagerBattleState);
 	syNetSyncStartVSSession();
+#ifdef PORT
+	/* Online VS: arm the peer transport for this battle and give both
+	 * machines the same RNG seed before any fighter exists. */
+	{
+		extern void port_netplay_prepare_battle(void);
+		port_netplay_prepare_battle();
+	}
+#endif
 	syNetPeerStartVSSession();
 
 	gSCManagerSceneData.is_reset = FALSE;
@@ -709,6 +717,14 @@ void scVSBattleStartScene(void)
 	syNetSyncFinishVSSession();
 	syNetReplayFinishVSSession();
 	syNetPeerStopVSSession();
+#ifdef PORT
+	{
+		/* Online is one match: leave matchmaking once the battle ends, but
+		 * remember to re-enter Online search after the results screen. */
+		extern void port_netplay_end_online_battle(void);
+		port_netplay_end_online_battle();
+	}
+#endif
 	gSCManagerSceneData.scene_prev = gSCManagerSceneData.scene_curr;
 	gSCManagerSceneData.scene_curr = nSCKindVSResults;
 
@@ -719,6 +735,16 @@ void scVSBattleStartScene(void)
 		{
 			// Override the next scene to immediately boot back to Character Select!
 			gSCManagerSceneData.scene_curr = nSCKindPlayersVS;
+#ifdef PORT
+			{
+				extern int port_netplay_online_take_return(void);
+				extern void mnPlayersVSOnlinePrepareReentry(void);
+				if (port_netplay_online_take_return() != 0)
+				{
+					mnPlayersVSOnlinePrepareReentry();
+				}
+			}
+#endif
 		}
 	}
 }

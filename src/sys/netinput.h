@@ -67,6 +67,8 @@ extern u32 syNetInputGetTick(void);
 extern void syNetInputSetTick(u32 tick);
 extern void syNetInputSetSlotSource(s32 player, SYNetInputSource source);
 extern SYNetInputSource syNetInputGetSlotSource(s32 player);
+extern void syNetInputSetLocalDevice(s32 player, s32 device);
+extern s32 syNetInputGetLocalDevice(s32 player);
 extern void syNetInputSetRemoteInput(s32 player, u32 tick, u16 buttons, s8 stick_x, s8 stick_y);
 extern void syNetInputSetSavedInput(s32 player, u32 tick, u16 buttons, s8 stick_x, s8 stick_y);
 extern sb32 syNetInputGetHistoryFrame(s32 player, u32 tick, SYNetInputFrame *out_frame);
@@ -88,5 +90,12 @@ extern u32 syNetInputGetPublishedInputChecksum(void);
 extern void syNetInputSetReplayMetadata(const SYNetInputReplayMetadata *metadata);
 extern sb32 syNetInputGetReplayMetadata(SYNetInputReplayMetadata *out_metadata);
 extern void syNetInputFuncRead(void);
+/* Online VS pad relay (port/netplay): this machine's own pad, and a pad frame
+ * published into a seat device with tap/release edges. */
+extern void syNetInputSetLocalPadDevice(s32 device);
+extern void syNetInputGetLocalPad(u16 *out_buttons, s8 *out_stick_x, s8 *out_stick_y);
+extern void syNetInputSetRelayPad(s32 device, u16 buttons, s8 stick_x, s8 stick_y);
+/* Online lockstep: TRUE once the peer published its frame for this tick. */
+extern sb32 syNetInputHasRemoteFrame(s32 player, u32 tick);
 
 #endif /* _SYNETINPUT_H_ */

@@ -1239,9 +1239,11 @@ void scManagerRunLoop(sb32 arg)
 				// apply competitive ruleset
 				{
 					extern int port_get_comp_ruleset(void);
+					extern int port_netplay_is_online_mode(void);
 					if (port_get_comp_ruleset())
 					{
 						int i;
+						int is_online = port_netplay_is_online_mode();
 						extern __typeof__(gSCManagerTransferBattleState) gSCManagerVSBattleState;
 
 						gSCManagerTransferBattleState.game_rules = 0x2; // Stock Mode
@@ -1250,7 +1252,10 @@ void scManagerRunLoop(sb32 arg)
 						gSCManagerTransferBattleState.is_show_score = FALSE;
 						gSCManagerTransferBattleState.item_toggles = 0; // No Items
 						gSCManagerTransferBattleState.item_appearance_rate = 4; // None
-						gSCManagerTransferBattleState.gkind = nGRKindPupupu; // Dream Land
+						if (!is_online)
+						{
+							gSCManagerTransferBattleState.gkind = nGRKindPupupu; // Dream Land
+						}
 
 						// set Team Attack to ON
 						if (gSCManagerTransferBattleState.is_team_battle == TRUE)
@@ -1261,7 +1266,10 @@ void scManagerRunLoop(sb32 arg)
 						gSCManagerVSBattleState.game_rules = 0x2;
 						gSCManagerVSBattleState.time_limit = 0;
 						gSCManagerVSBattleState.stocks = 3;
-						gSCManagerVSBattleState.gkind = nGRKindPupupu;
+						if (!is_online)
+						{
+							gSCManagerVSBattleState.gkind = nGRKindPupupu;
+						}
 
 						for (i = 0; i < GMCOMMON_PLAYERS_MAX; i++)
 						{

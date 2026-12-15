@@ -3432,6 +3432,19 @@ void mnVSResultsFuncRun(GObj *gobj)
 				}
 			}
 		}
+#ifdef PORT
+		{
+			/* An Online battle returns to a fresh Online search, not to a
+			 * lobby that still holds the old opponent. */
+			extern int port_netplay_online_take_return(void);
+			extern void mnPlayersVSOnlinePrepareReentry(void);
+			if (port_netplay_online_take_return() != 0)
+			{
+				unlocks_num = 0;
+				mnPlayersVSOnlinePrepareReentry();
+			}
+		}
+#endif
 		if (unlocks_num != 0)
 		{
 			gSCManagerSceneData.scene_prev = gSCManagerSceneData.scene_curr;
